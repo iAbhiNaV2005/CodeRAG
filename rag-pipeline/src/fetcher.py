@@ -104,6 +104,7 @@ class FetchResult:
     commit_hash: str
     files: list[RawFile] = field(default_factory=list)
     skipped_count: int = 0
+    truncated: bool = False
 
 
 def parse_github_url(url: str) -> tuple[str, str]:
@@ -181,6 +182,12 @@ def fetch_repo(repo_url: str, upload_to_s3: bool = True) -> FetchResult:
     except GithubException as e:
         raise ValueError(f"Could not access repo {owner}/{repo_name}: {e}") from e
 
+    if getattr(repo, "size", 0) and repo.size > settings.max_repo_size_kb:
+        raise ValueError(
+            f"Repository {owner}/{repo_name} ({repo.size // 1024} MB) exceeds the "
+            f"{settings.max_repo_size_kb // 1024} MB demo limit. Try a smaller repository."
+        )
+
     # Get the latest commit hash from the default branch
     default_branch = repo.default_branch
     commit_hash = repo.get_branch(default_branch).commit.sha
@@ -204,10 +211,22 @@ def fetch_repo(repo_url: str, upload_to_s3: bool = True) -> FetchResult:
     # Walk the file tree recursively
     files: list[RawFile] = []
     skipped = 0
+    total_bytes = 0
+    truncated = False
+
+    def _limit_reached() -> bool:
+        return (
+            len(files) >= settings.max_repo_files
+            or total_bytes >= settings.max_repo_total_bytes
+        )
 
     def _walk_tree(contents):
-        nonlocal skipped
+        nonlocal skipped, total_bytes, truncated
         for content_file in contents:
+            if _limit_reached():
+                truncated = True
+                return
+
             if content_file.type == "dir":
                 if not _should_skip_path(content_file.path):
                     try:
@@ -244,13 +263,19 @@ def fetch_repo(repo_url: str, upload_to_s3: bool = True) -> FetchResult:
                 skipped += 1
                 continue
 
+            decoded_size = len(decoded.encode("utf-8"))
+            if total_bytes + decoded_size > settings.max_repo_total_bytes:
+                truncated = True
+                return
+
             raw_file = RawFile(
                 path=content_file.path,
                 language=language,
                 content=decoded,
-                size=content_file.size or len(decoded),
+                size=content_file.size or decoded_size,
             )
             files.append(raw_file)
+            total_bytes += decoded_size
 
             # Upload to S3
             if s3_client:
@@ -271,9 +296,15 @@ def fetch_repo(repo_url: str, upload_to_s3: bool = True) -> FetchResult:
     except GithubException as e:
         raise RuntimeError(f"Failed to read repository contents: {e}") from e
 
+    if truncated:
+        logger.warning(
+            "Repo %s truncated at %d files / %d bytes (demo cap)",
+            repo_id, len(files), total_bytes,
+        )
+
     logger.info(
-        "Fetched %d files, skipped %d (repo: %s)",
-        len(files), skipped, repo_id,
+        "Fetched %d files, skipped %d, total_bytes=%d (repo: %s)",
+        len(files), skipped, total_bytes, repo_id,
     )
 
     return FetchResult(
@@ -282,4 +313,5 @@ def fetch_repo(repo_url: str, upload_to_s3: bool = True) -> FetchResult:
         commit_hash=commit_hash,
         files=files,
         skipped_count=skipped,
+        truncated=truncated,
     )

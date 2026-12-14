@@ -75,6 +75,20 @@ class Settings(BaseSettings):
         default=5, description="Number of chunks to retrieve per query"
     )
 
+    # --- Ingestion Guardrails (protects small EC2 & GitHub/LLM quota) ---
+    max_repo_size_kb: int = Field(
+        default=150_000,
+        description="Maximum GitHub repo size (KB) allowed for demo ingestion",
+    )
+    max_repo_files: int = Field(
+        default=300,
+        description="Maximum number of code files fetched per repository",
+    )
+    max_repo_total_bytes: int = Field(
+        default=3_000_000,
+        description="Maximum total decoded source bytes fetched per repository",
+    )
+
     model_config = {
         "env_file": ".env",
         "env_file_encoding": "utf-8",

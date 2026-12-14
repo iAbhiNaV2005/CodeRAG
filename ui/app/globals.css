@@ -493,12 +493,88 @@ body {
 .message-meta {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 10px;
   font-size: 13px;
   font-weight: 600;
   color: var(--ink);
   text-transform: uppercase;
   letter-spacing: 0.04em;
+}
+
+.share-link-btn {
+  background: var(--surface);
+  border: none;
+  color: var(--accent);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: 0;
+  padding: 4px 10px;
+  border-radius: var(--radius);
+  cursor: pointer;
+  transition: background 0.15s ease-out;
+}
+
+.share-link-btn:hover {
+  background: var(--surface-hover);
+}
+
+.feedback-bar {
+  margin-top: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--surface);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.feedback-btn {
+  background: var(--surface);
+  border: none;
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 10px;
+  border-radius: var(--radius);
+  cursor: pointer;
+  transition: background 0.15s ease-out;
+}
+
+.feedback-btn:hover {
+  background: var(--surface-hover);
+}
+
+.feedback-btn.active {
+  background: var(--accent-subtle);
+  color: var(--accent);
+}
+
+.feedback-input {
+  flex: 1;
+  min-width: 180px;
+  background: var(--surface);
+  border: none;
+  color: var(--ink);
+  padding: 6px 10px;
+  font-size: 13px;
+  font-family: var(--font-sans);
+  border-radius: var(--radius);
+  outline: none;
+}
+
+.feedback-input:focus {
+  outline: 2px solid var(--accent);
+}
+
+.preset-chip.recent {
+  background: var(--accent-subtle);
+  color: var(--accent-hover);
 }
 
 /* ── Markdown Content inside messages ── */

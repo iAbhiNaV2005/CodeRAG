@@ -5,16 +5,55 @@ import { ingestRepo, getIngestStatus, streamChat, clearToken, checkGatewayHealth
 import { trackEvent } from "./lib/analytics";
 
 const SAMPLE_REPOS = [
-  { name: "sindresorhus/is", url: "https://github.com/sindresorhus/is", note: "Indexed (275 chunks)" },
-  { name: "expressjs/express", url: "https://github.com/expressjs/express", note: "Node.js framework" },
-  { name: "pallets/flask", url: "https://github.com/pallets/flask", note: "Python web microframework" },
+  { name: "sindresorhus/is", url: "https://github.com/sindresorhus/is", note: "TypeScript • 275 chunks" },
+  { name: "expressjs/express", url: "https://github.com/expressjs/express", note: "Node.js • 917 chunks" },
+  { name: "pallets/flask", url: "https://github.com/pallets/flask", note: "Python • 924 chunks" },
 ];
 
-const SUGGESTED_QUESTIONS = [
-  "What are the main functions and types exported by this repository?",
-  "How does type checking and validation work under the hood?",
-  "Show an example of how to use this library in production.",
+const REPO_QUESTIONS = {
+  "sindresorhus/is": [
+    "What are the main type guards exported by this repository?",
+    "How does type checking and validation work under the hood?",
+    "Show an example of how TypeScript type predicates are written here.",
+  ],
+  "expressjs/express": [
+    "How does app.use() register middleware and path prefixes?",
+    "How does Express match routes and call next() in the router?",
+    "How is res.json() implemented in Express?",
+  ],
+  "pallets/flask": [
+    "How does @app.route() register URL rules in Flask?",
+    "How do Flask application and request contexts work under the hood?",
+    "How does Flask handle exceptions and error handlers?",
+  ],
+};
+
+const DEFAULT_SUGGESTED_QUESTIONS = [
+  "What is the overall architecture and entry point of this repository?",
+  "What are the main modules, classes, or functions exported here?",
+  "Show a concrete usage flow traced across the source files.",
 ];
+
+const SAVED_REPOS_KEY = "rag_saved_repos";
+
+function loadSavedRepos() {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = localStorage.getItem(SAVED_REPOS_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveRepoEntry(entry) {
+  if (typeof window === "undefined" || !entry?.repo_id) return [];
+  const existing = loadSavedRepos().filter((r) => r.repo_id !== entry.repo_id && r.repo_url !== entry.repo_url);
+  const updated = [{ ...entry, last_used: Date.now() }, ...existing].slice(0, 6);
+  localStorage.setItem(SAVED_REPOS_KEY, JSON.stringify(updated));
+  return updated;
+}
 
 /** Minimalist markdown formatter for code blocks, inline code, lists and paragraphs */
 function FormattedMessage({ content }) {
@@ -156,6 +195,71 @@ function CitationItem({ source }) {
   );
 }
 
+/** Lightweight 1-line feedback control for completed answers. */
+function AnswerFeedback({ repoId, question, sourceCount }) {
+  const [rating, setRating] = useState(null);
+  const [comment, setComment] = useState("");
+  const [submitted, setSubmitted] = useState(false);
+
+  const sendFeedback = (selectedRating, note = "") => {
+    trackEvent("answer_feedback", {
+      rating: selectedRating,
+      comment: note.trim() || null,
+      repo_id: repoId,
+      question,
+      source_count: sourceCount,
+    });
+    setSubmitted(true);
+  };
+
+  if (submitted) {
+    return <div className="feedback-bar">Thanks for the feedback!</div>;
+  }
+
+  return (
+    <div className="feedback-bar">
+      <span>Helpful?</span>
+      <button
+        type="button"
+        className={`feedback-btn ${rating === "up" ? "active" : ""}`}
+        onClick={() => {
+          setRating("up");
+          sendFeedback("up");
+        }}
+      >
+        Yes
+      </button>
+      <button
+        type="button"
+        className={`feedback-btn ${rating === "down" ? "active" : ""}`}
+        onClick={() => setRating("down")}
+      >
+        Needs work
+      </button>
+      {rating === "down" && (
+        <form
+          style={{ display: "flex", gap: "8px", flex: 1, minWidth: "220px" }}
+          onSubmit={(e) => {
+            e.preventDefault();
+            sendFeedback("down", comment);
+          }}
+        >
+          <input
+            type="text"
+            className="feedback-input"
+            value={comment}
+            onChange={(e) => setComment(e.target.value)}
+            placeholder="What was missing or inaccurate?"
+          />
+          <button type="submit" className="feedback-btn active">
+            Send
+          </button>
+        </form>
+      )}
+    </div>
+  );
+}
+
 export default function Home() {
   const [repoUrl, setRepoUrl] = useState("");
   const [repoId, setRepoId] = useState(null);
@@ -166,10 +270,13 @@ export default function Home() {
   const [streaming, setStreaming] = useState(false);
   const [ingesting, setIngesting] = useState(false);
   const [gatewayOk, setGatewayOk] = useState(true);
+  const [savedRepos, setSavedRepos] = useState([]);
+  const [copiedMsgIdx, setCopiedMsgIdx] = useState(null);
 
   const chatRef = useRef(null);
   const questionRef = useRef(null);
   const pollRef = useRef(null);
+  const pendingSharedQuestionRef = useRef(null);
 
   // Check gateway health and restore saved repo on mount
   useEffect(() => {
@@ -227,16 +334,32 @@ export default function Home() {
         setRepoId(data.repo_id);
 
         if (data.status === "READY") {
-          setIngestState({ status: "READY", ...data });
+          let readyState = { status: "READY", repo_url: targetUrl, ...data };
+          try {
+            const fullStatus = await getIngestStatus(data.repo_id);
+            readyState = { ...readyState, ...fullStatus };
+          } catch {
+            // Keep basic READY state if status lookup fails
+          }
+          setIngestState(readyState);
           setIngesting(false);
           localStorage.setItem("rag_repo_id", data.repo_id);
           localStorage.setItem("rag_repo_url", targetUrl);
+          setSavedRepos(
+            saveRepoEntry({
+              repo_id: data.repo_id,
+              repo_url: targetUrl,
+              name: targetUrl.replace(/^https?:\/\/github\.com\//, "").replace(/\.git$/, ""),
+              chunk_count: readyState.chunk_count ?? null,
+              language_breakdown: readyState.language_breakdown ?? {},
+            })
+          );
           trackEvent("repo_ingest_completed", {
             repo_id: data.repo_id,
             repo_url: targetUrl,
             status: "READY",
             cached: true,
-            chunk_count: data.chunk_count ?? null,
+            chunk_count: readyState.chunk_count ?? null,
           });
           questionRef.current?.focus();
           return;
@@ -263,6 +386,15 @@ export default function Home() {
               if (status.status === "READY") {
                 localStorage.setItem("rag_repo_id", data.repo_id);
                 localStorage.setItem("rag_repo_url", targetUrl);
+                setSavedRepos(
+                  saveRepoEntry({
+                    repo_id: data.repo_id,
+                    repo_url: targetUrl,
+                    name: targetUrl.replace(/^https?:\/\/github\.com\//, "").replace(/\.git$/, ""),
+                    chunk_count: status.chunk_count ?? null,
+                    language_breakdown: status.language_breakdown ?? {},
+                  })
+                );
                 questionRef.current?.focus();
               }
             }
@@ -389,6 +521,7 @@ export default function Home() {
 
   const handleResetRepo = () => {
     trackEvent("repo_switched", { previous_repo_id: repoId });
+    pendingSharedQuestionRef.current = null;
     setRepoId(null);
     setRepoUrl("");
     setIngestState(null);
@@ -399,10 +532,64 @@ export default function Home() {
     localStorage.removeItem("rag_session_id");
   };
 
+  // Handle shareable ?repo=...&q=... links and load saved repositories on mount
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    setSavedRepos(loadSavedRepos());
+
+    const params = new URLSearchParams(window.location.search);
+    const sharedRepo = params.get("repo");
+    const sharedQuestion = params.get("q");
+
+    if (sharedRepo) {
+      trackEvent("shared_link_opened", {
+        repo_url: sharedRepo,
+        has_question: Boolean(sharedQuestion),
+      });
+      if (sharedQuestion) {
+        pendingSharedQuestionRef.current = sharedQuestion;
+      }
+      setRepoUrl(sharedRepo);
+      handleIngest(sharedRepo);
+    }
+    // Run once on initial mount for URL params
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Auto-run pending shared question once the repository finishes loading
+  useEffect(() => {
+    if (
+      ingestState?.status === "READY" &&
+      repoId &&
+      pendingSharedQuestionRef.current &&
+      !streaming
+    ) {
+      const qToRun = pendingSharedQuestionRef.current;
+      pendingSharedQuestionRef.current = null;
+      handleAsk(qToRun);
+    }
+  }, [ingestState?.status, repoId, streaming, handleAsk]);
+
+  const handleCopyShareLink = (userQuestionText, msgIndex) => {
+    const targetRepo = repoUrl || (displayRepoName ? `https://github.com/${displayRepoName}` : "");
+    if (!targetRepo || !userQuestionText) return;
+
+    const shareUrl = `${window.location.origin}/?repo=${encodeURIComponent(targetRepo)}&q=${encodeURIComponent(userQuestionText)}`;
+    navigator.clipboard?.writeText(shareUrl);
+    setCopiedMsgIdx(msgIndex);
+    setTimeout(() => setCopiedMsgIdx(null), 2000);
+    trackEvent("share_link_copied", {
+      repo_id: repoId,
+      repo_url: targetRepo,
+    });
+  };
+
   const isReady = ingestState?.status === "READY";
   const displayRepoName = repoId
     ? repoId.replace(/^github_/, "").replace(/_[a-f0-9]{8,}$/, "").replace(/_/g, "/")
     : null;
+  const suggestedQuestions =
+    REPO_QUESTIONS[displayRepoName] || DEFAULT_SUGGESTED_QUESTIONS;
 
   return (
     <div className="app-shell">
@@ -500,6 +687,31 @@ export default function Home() {
                 </button>
               ))}
             </div>
+
+            {savedRepos.length > 0 && (
+              <div className="presets-row">
+                <span>Your recent repos:</span>
+                {savedRepos.map((saved) => (
+                  <button
+                    key={saved.repo_id}
+                    type="button"
+                    className="preset-chip recent"
+                    disabled={ingesting}
+                    onClick={() => {
+                      trackEvent("saved_repo_clicked", {
+                        repo_id: saved.repo_id,
+                        repo_url: saved.repo_url,
+                      });
+                      setRepoUrl(saved.repo_url);
+                      handleIngest(saved.repo_url);
+                    }}
+                  >
+                    {saved.name}
+                    {saved.chunk_count ? ` (${saved.chunk_count} chunks)` : ""}
+                  </button>
+                ))}
+              </div>
+            )}
 
             {/* Ingestion Status Feedback */}
             {ingestState && (
@@ -623,7 +835,7 @@ export default function Home() {
                     Answers are synthesized from retrieved source files with similarity rankings and line citations.
                   </p>
                   <div className="sample-prompts">
-                    {SUGGESTED_QUESTIONS.map((sq, i) => (
+                    {suggestedQuestions.map((sq, i) => (
                       <button
                         key={i}
                         type="button"
@@ -637,29 +849,53 @@ export default function Home() {
                 </div>
               )}
 
-              {messages.map((msg, i) => (
-                <div key={i} className={`message-card ${msg.role}`}>
-                  <div className="message-meta">
-                    <span>{msg.role === "assistant" ? "Code RAG" : "You"}</span>
-                  </div>
+              {messages.map((msg, i) => {
+                const isLastStreaming = streaming && i === messages.length - 1;
+                const pairedQuestion =
+                  msg.role === "assistant" && i > 0 ? messages[i - 1]?.content : "";
 
-                  <div className={streaming && i === messages.length - 1 ? "streaming-cursor" : ""}>
-                    <FormattedMessage content={msg.content} />
-                  </div>
-
-                  {/* Grounded Source Citations */}
-                  {msg.sources?.length > 0 && (
-                    <div className="sources-drawer">
-                      <span className="sources-header">Grounded code citations ({msg.sources.length})</span>
-                      <div className="sources-grid">
-                        {msg.sources.map((src, j) => (
-                          <CitationItem key={j} source={src} />
-                        ))}
-                      </div>
+                return (
+                  <div key={i} className={`message-card ${msg.role}`}>
+                    <div className="message-meta">
+                      <span>{msg.role === "assistant" ? "Code RAG" : "You"}</span>
+                      {msg.role === "assistant" && !isLastStreaming && msg.content && pairedQuestion && (
+                        <button
+                          type="button"
+                          className="share-link-btn"
+                          onClick={() => handleCopyShareLink(pairedQuestion, i)}
+                        >
+                          {copiedMsgIdx === i ? "Link copied" : "Copy share link"}
+                        </button>
+                      )}
                     </div>
-                  )}
-                </div>
-              ))}
+
+                    <div className={isLastStreaming ? "streaming-cursor" : ""}>
+                      <FormattedMessage content={msg.content} />
+                    </div>
+
+                    {/* Grounded Source Citations */}
+                    {msg.sources?.length > 0 && (
+                      <div className="sources-drawer">
+                        <span className="sources-header">Grounded code citations ({msg.sources.length})</span>
+                        <div className="sources-grid">
+                          {msg.sources.map((src, j) => (
+                            <CitationItem key={j} source={src} />
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* 1-line feedback bar */}
+                    {msg.role === "assistant" && !isLastStreaming && msg.content && (
+                      <AnswerFeedback
+                        repoId={repoId}
+                        question={pairedQuestion}
+                        sourceCount={msg.sources?.length || 0}
+                      />
+                    )}
+                  </div>
+                );
+              })}
             </div>
 
             {/* Sticky Question Dock */}

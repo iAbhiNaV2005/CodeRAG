@@ -4,9 +4,12 @@ Unit tests for the GitHub fetcher.
 Tests URL parsing and file filtering logic (deterministic, no API calls).
 """
 
+from unittest.mock import MagicMock, patch
+
 import pytest
 
-from src.fetcher import parse_github_url, generate_repo_id, _should_skip_path, _get_language
+from src.config import Settings
+from src.fetcher import parse_github_url, generate_repo_id, _should_skip_path, _get_language, fetch_repo
 
 
 class TestParseGithubUrl:
@@ -93,3 +96,45 @@ class TestGetLanguage:
 
     def test_java(self):
         assert _get_language("com/example/App.java") == "java"
+
+
+class TestFetchRepoGuardrails:
+    """Tests for repository size, file-count, and byte caps."""
+
+    def test_rejects_oversized_repo(self):
+        mock_repo = MagicMock()
+        mock_repo.size = 300_000
+        mock_gh = MagicMock()
+        mock_gh.get_repo.return_value = mock_repo
+
+        with patch("src.fetcher.get_settings", return_value=Settings(max_repo_size_kb=150_000)), \
+             patch("src.fetcher.Github", return_value=mock_gh):
+            with pytest.raises(ValueError, match="exceeds the"):
+                fetch_repo("https://github.com/owner/huge-repo", upload_to_s3=False)
+
+    def test_truncates_at_max_files(self):
+        def make_file(idx):
+            f = MagicMock()
+            f.type = "file"
+            f.path = f"src/file_{idx}.py"
+            f.size = 20
+            f.decoded_content = f"x = {idx}\n".encode("utf-8")
+            return f
+
+        mock_branch = MagicMock()
+        mock_branch.commit.sha = "abc123def456789"
+        mock_repo = MagicMock()
+        mock_repo.size = 500
+        mock_repo.default_branch = "main"
+        mock_repo.get_branch.return_value = mock_branch
+        mock_repo.get_contents.return_value = [make_file(i) for i in range(5)]
+
+        mock_gh = MagicMock()
+        mock_gh.get_repo.return_value = mock_repo
+
+        with patch("src.fetcher.get_settings", return_value=Settings(max_repo_files=2)), \
+             patch("src.fetcher.Github", return_value=mock_gh):
+            result = fetch_repo("https://github.com/owner/demo", upload_to_s3=False)
+
+        assert len(result.files) == 2
+        assert result.truncated is True
