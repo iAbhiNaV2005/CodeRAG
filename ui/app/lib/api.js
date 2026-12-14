@@ -5,6 +5,8 @@
  * and downstream FastAPI RAG services.
  */
 
+import { getOrCreateUserId } from "./analytics";
+
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "/api";
 
 let _token = null;
@@ -54,7 +56,7 @@ export async function getToken(forceRefresh = false) {
   }
 
   const userId =
-    (typeof window !== "undefined" && localStorage.getItem("rag_user_id")) ||
+    getOrCreateUserId() ||
     "user_" + Math.random().toString(36).slice(2, 8);
 
   const res = await fetch(`${API_BASE}/auth/token`, {
@@ -102,6 +104,16 @@ async function fetchWithAuth(url, options = {}) {
   }
 
   return res;
+}
+
+/** GET /health — verify gateway and downstream service availability. */
+export async function checkGatewayHealth() {
+  try {
+    const res = await fetch(`${API_BASE}/health`, { cache: "no-store" });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 /** POST /ingest — start repo ingestion */

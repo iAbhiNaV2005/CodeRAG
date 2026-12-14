@@ -1,4 +1,5 @@
 import "./globals.css";
+import { AnalyticsProvider } from "./providers";
 
 export const metadata = {
   title: "Code RAG — Grounded Source Code Q&A",
@@ -17,7 +18,9 @@ export default function RootLayout({ children }) {
           rel="stylesheet"
         />
       </head>
-      <body>{children}</body>
+      <body>
+        <AnalyticsProvider>{children}</AnalyticsProvider>
+      </body>
     </html>
   );
 }

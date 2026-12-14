@@ -1,7 +1,8 @@
 "use client";
 
 import { useState, useRef, useEffect, useCallback } from "react";
-import { ingestRepo, getIngestStatus, streamChat, clearToken } from "./lib/api";
+import { ingestRepo, getIngestStatus, streamChat, clearToken, checkGatewayHealth } from "./lib/api";
+import { trackEvent } from "./lib/analytics";
 
 const SAMPLE_REPOS = [
   { name: "sindresorhus/is", url: "https://github.com/sindresorhus/is", note: "Indexed (275 chunks)" },
@@ -127,9 +128,20 @@ function CodeSnippetBlock({ language, code }) {
 function CitationItem({ source }) {
   const [expanded, setExpanded] = useState(false);
 
+  const handleToggle = () => {
+    const next = !expanded;
+    setExpanded(next);
+    if (next) {
+      trackEvent("citation_expanded", {
+        file_path: source.file_path,
+        similarity: source.similarity,
+      });
+    }
+  };
+
   return (
     <div className="source-card">
-      <div className="source-title-row" onClick={() => setExpanded(!expanded)}>
+      <div className="source-title-row" onClick={handleToggle}>
         <code className="source-path">
           {source.file_path}:{source.start_line}-{source.end_line}
         </code>
@@ -159,9 +171,15 @@ export default function Home() {
   const questionRef = useRef(null);
   const pollRef = useRef(null);
 
-  // Restore saved repo and verify state
+  // Check gateway health and restore saved repo on mount
   useEffect(() => {
     if (typeof window === "undefined") return;
+
+    checkGatewayHealth().then((ok) => {
+      setGatewayOk(ok);
+      trackEvent("gateway_health_checked", { ok });
+    });
+
     const savedRepo = localStorage.getItem("rag_repo_id");
     const savedUrl = localStorage.getItem("rag_repo_url");
     const savedSession = localStorage.getItem("rag_session_id");
@@ -196,6 +214,9 @@ export default function Home() {
       const targetUrl = (urlToIngest || repoUrl).trim();
       if (!targetUrl || ingesting) return;
 
+      const isPreset = SAMPLE_REPOS.some((s) => s.url === targetUrl);
+      trackEvent("repo_ingest_started", { repo_url: targetUrl, is_preset: isPreset });
+
       setIngesting(true);
       setIngestState({ status: "PROCESSING", message: "Starting repository ingestion pipeline..." });
       setMessages([]);
@@ -210,6 +231,13 @@ export default function Home() {
           setIngesting(false);
           localStorage.setItem("rag_repo_id", data.repo_id);
           localStorage.setItem("rag_repo_url", targetUrl);
+          trackEvent("repo_ingest_completed", {
+            repo_id: data.repo_id,
+            repo_url: targetUrl,
+            status: "READY",
+            cached: true,
+            chunk_count: data.chunk_count ?? null,
+          });
           questionRef.current?.focus();
           return;
         }
@@ -224,6 +252,14 @@ export default function Home() {
             if (status.status === "READY" || status.status === "FAILED") {
               clearInterval(pollRef.current);
               setIngesting(false);
+              trackEvent("repo_ingest_completed", {
+                repo_id: data.repo_id,
+                repo_url: targetUrl,
+                status: status.status,
+                cached: false,
+                chunk_count: status.chunk_count ?? null,
+                error_message: status.error_message || null,
+              });
               if (status.status === "READY") {
                 localStorage.setItem("rag_repo_id", data.repo_id);
                 localStorage.setItem("rag_repo_url", targetUrl);
@@ -236,11 +272,18 @@ export default function Home() {
           }
         }, 2500);
       } catch (err) {
+        const errorMessage = err.message || "Could not process repository";
         setIngestState({
           status: "FAILED",
-          error_message: err.message || "Could not process repository",
+          error_message: errorMessage,
         });
         setIngesting(false);
+        trackEvent("repo_ingest_completed", {
+          repo_url: targetUrl,
+          status: "FAILED",
+          cached: false,
+          error_message: errorMessage,
+        });
       }
     },
     [repoUrl, ingesting]
@@ -258,6 +301,14 @@ export default function Home() {
       const q = (questionText || question).trim();
       if (!q || streaming || !repoId) return;
 
+      const isSuggested = Boolean(questionText);
+      const turnNumber = Math.floor(messages.length / 2) + 1;
+      trackEvent("question_asked", {
+        repo_id: repoId,
+        is_suggested: isSuggested,
+        turn_number: turnNumber,
+      });
+
       setQuestion("");
       setStreaming(true);
 
@@ -268,9 +319,13 @@ export default function Home() {
       ]);
 
       let fullText = "";
+      let sourceCount = 0;
+      let activeSessionId = sessionId;
+      let finished = false;
 
       await streamChat(repoId, q, sessionId, {
         onSession: (sid) => {
+          activeSessionId = sid;
           setSessionId(sid);
           localStorage.setItem("rag_session_id", sid);
         },
@@ -286,6 +341,7 @@ export default function Home() {
           });
         },
         onSources: (sources) => {
+          sourceCount = sources?.length || 0;
           setMessages((prev) => {
             const updated = [...prev];
             const last = updated[updated.length - 1];
@@ -296,9 +352,23 @@ export default function Home() {
           });
         },
         onDone: () => {
+          if (!finished) {
+            finished = true;
+            trackEvent("answer_completed", {
+              repo_id: repoId,
+              session_id: activeSessionId,
+              source_count: sourceCount,
+              response_length: fullText.length,
+            });
+          }
           setStreaming(false);
         },
         onError: (err) => {
+          finished = true;
+          trackEvent("answer_error", {
+            repo_id: repoId,
+            error: String(err),
+          });
           setMessages((prev) => {
             const updated = [...prev];
             const last = updated[updated.length - 1];
@@ -314,10 +384,11 @@ export default function Home() {
         },
       });
     },
-    [question, streaming, repoId, sessionId]
+    [question, streaming, repoId, sessionId, messages.length]
   );
 
   const handleResetRepo = () => {
+    trackEvent("repo_switched", { previous_repo_id: repoId });
     setRepoId(null);
     setRepoUrl("");
     setIngestState(null);
@@ -417,6 +488,10 @@ export default function Home() {
                   className="preset-chip"
                   disabled={ingesting}
                   onClick={() => {
+                    trackEvent("preset_clicked", {
+                      repo_name: sample.name,
+                      repo_url: sample.url,
+                    });
                     setRepoUrl(sample.url);
                     handleIngest(sample.url);
                   }}
