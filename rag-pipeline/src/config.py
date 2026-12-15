@@ -46,8 +46,12 @@ class Settings(BaseSettings):
         description="Google AI API key for Gemini",
     )
     llm_model: str = Field(
-        default="gemini-2.5-flash",
-        description="LLM model name for the chat/query LangChain integration",
+        default="gemini-3.6-flash",
+        description="Primary LLM model name for the chat/query LangChain integration",
+    )
+    llm_fallback_models: str = Field(
+        default="gemini-3.5-flash-lite,gemini-2.5-flash",
+        description="Comma-separated fallback LLM models used automatically on 429/quota errors",
     )
     llm_temperature: float = Field(
         default=0.1,
@@ -102,25 +106,47 @@ def get_settings() -> Settings:
     return Settings()
 
 
-# ── Cached LLM instance ──────────────────────────────────────────
-_llm = None
+# ── Cached LLM instances ─────────────────────────────────────────
+_llm_cache: dict[str, object] = {}
 
 
-def get_llm():
+def get_llm_candidates() -> list[str]:
+    """Return ordered, deduplicated list of primary + fallback LLM model names."""
+    settings = get_settings()
+    candidates = [settings.llm_model.strip()]
+    for name in settings.llm_fallback_models.split(","):
+        cleaned = name.strip()
+        if cleaned and cleaned not in candidates:
+            candidates.append(cleaned)
+    return [c for c in candidates if c]
+
+
+def is_quota_error(exc: Exception) -> bool:
+    """Return True when an exception indicates a 429 / quota / rate-limit failure."""
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    return any(
+        marker in msg
+        for marker in ("429", "resource_exhausted", "quota", "rate limit", "ratelimit")
+    )
+
+
+def get_llm(model_name: str | None = None):
     """
-    Get or create the LangChain ChatGoogleGenerativeAI instance (singleton).
+    Get or create a cached LangChain ChatGoogleGenerativeAI instance for the model.
 
-    Avoids re-instantiating the model client on every request.
+    Uses max_retries=1 so 429 quota errors fail fast and allow immediate fallback.
     """
-    global _llm
-    if _llm is None:
+    settings = get_settings()
+    target_model = (model_name or settings.llm_model).strip()
+
+    if target_model not in _llm_cache:
         from langchain_google_genai import ChatGoogleGenerativeAI
 
-        settings = get_settings()
-        _llm = ChatGoogleGenerativeAI(
-            model=settings.llm_model,
+        _llm_cache[target_model] = ChatGoogleGenerativeAI(
+            model=target_model,
             google_api_key=settings.google_api_key,
             temperature=settings.llm_temperature,
             max_output_tokens=settings.llm_max_output_tokens,
+            max_retries=1,
         )
-    return _llm
+    return _llm_cache[target_model]

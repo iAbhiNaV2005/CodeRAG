@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 
 from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
 
-from src.config import get_settings, get_llm
+from src.config import get_settings, get_llm, get_llm_candidates, is_quota_error
 from src.embedder import embed_query
 from src.storage import SearchResult, search_similar
 
@@ -145,11 +145,27 @@ def query(
 
     messages.append(HumanMessage(content=user_message_content))
 
-    # Step 4: Call LLM
-    llm = get_llm()
-    logger.info("Calling LLM (%s)...", settings.llm_model)
-
-    response = llm.invoke(messages)
+    # Step 4: Call LLM with automatic fallback on 429 / quota errors
+    candidates = get_llm_candidates()
+    response = None
+    last_error: Exception | None = None
+    for idx, model_name in enumerate(candidates):
+        try:
+            logger.info("Calling LLM (%s)...", model_name)
+            response = get_llm(model_name).invoke(messages)
+            last_error = None
+            break
+        except Exception as e:
+            last_error = e
+            if idx < len(candidates) - 1 and is_quota_error(e):
+                logger.warning(
+                    "Model %s hit quota/rate limit; falling back to %s",
+                    model_name, candidates[idx + 1],
+                )
+                continue
+            raise
+    if response is None and last_error is not None:
+        raise last_error
     # LangChain v1: .text safely extracts the human-readable text from the
     # response, regardless of whether content is a plain string or structured
     # content blocks.

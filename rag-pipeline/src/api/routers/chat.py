@@ -14,7 +14,7 @@ from sse_starlette.sse import EventSourceResponse
 from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
 
 from src.api.models import ChatRequest
-from src.config import get_llm
+from src.config import get_llm, get_llm_candidates, is_quota_error
 from src.embedder import embed_query
 from src.storage import search_similar
 from src.dynamo.repos import get_repo
@@ -24,6 +24,25 @@ from src.retriever import SYSTEM_PROMPT, _build_context_block
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/chat", tags=["Chat"])
+
+
+def _extract_token_text(chunk) -> str:
+    """Extract plain text from a streaming AIMessageChunk (str or content-block list)."""
+    content = getattr(chunk, "content", None)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and block.get("type", "text") == "text":
+                text = block.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "".join(parts)
+    text_attr = getattr(chunk, "text", None)
+    return str(text_attr) if text_attr else ""
 
 
 async def _stream_answer(
@@ -82,27 +101,40 @@ async def _stream_answer(
 
     messages.append(HumanMessage(content=user_message_content))
 
-    # Step 4: Stream from LLM (singleton instance from config)
-    llm = get_llm()
-
+    # Step 4: Stream from LLM with automatic fallback on 429 / quota errors
+    candidates = get_llm_candidates()
     full_answer = ""
+    last_error: Exception | None = None
 
-    try:
-        async for chunk in llm.astream(messages):
-            # LangChain v1: chunk.content is still a string for text-only
-            # streaming via AIMessageChunk.
-            token = chunk.content
-            if token:
-                full_answer += token
-                yield {"event": "message", "data": json.dumps({
-                    "type": "token",
-                    "content": token,
-                })}
-    except Exception as e:
-        logger.error("LLM streaming error: %s", e)
+    for idx, model_name in enumerate(candidates):
+        llm = get_llm(model_name)
+        try:
+            async for chunk in llm.astream(messages):
+                token = _extract_token_text(chunk)
+                if token:
+                    full_answer += token
+                    yield {"event": "message", "data": json.dumps({
+                        "type": "token",
+                        "content": token,
+                    })}
+            last_error = None
+            break
+        except Exception as e:
+            last_error = e
+            has_next = idx < len(candidates) - 1
+            if not full_answer and has_next and is_quota_error(e):
+                logger.warning(
+                    "Model %s hit quota/rate limit (%s); falling back to %s",
+                    model_name, str(e)[:120], candidates[idx + 1],
+                )
+                continue
+            logger.error("LLM streaming error on %s: %s", model_name, e)
+            break
+
+    if last_error is not None:
         yield {"event": "message", "data": json.dumps({
             "type": "error",
-            "content": f"LLM error: {str(e)[:200]}",
+            "content": f"LLM error: {str(last_error)[:200]}",
         })}
         yield {"event": "message", "data": json.dumps({"type": "done"})}
         return
