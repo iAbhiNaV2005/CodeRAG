@@ -46,12 +46,16 @@ class Settings(BaseSettings):
         description="Google AI API key for Gemini",
     )
     llm_model: str = Field(
-        default="gemini-3.6-flash",
+        default="gemini-3.5-flash-lite",
         description="Primary LLM model name for the chat/query LangChain integration",
     )
     llm_fallback_models: str = Field(
-        default="gemini-3.5-flash-lite,gemini-2.5-flash",
+        default="gemini-3.1-flash-lite,gemini-2.5-flash",
         description="Comma-separated fallback LLM models used automatically on 429/quota errors",
+    )
+    llm_thinking_level: str = Field(
+        default="minimal",
+        description="Thinking level passed to Gemini Flash models to keep responses fast",
     )
     llm_temperature: float = Field(
         default=0.1,
@@ -148,5 +152,6 @@ def get_llm(model_name: str | None = None):
             temperature=settings.llm_temperature,
             max_output_tokens=settings.llm_max_output_tokens,
             max_retries=1,
+            thinking_level=settings.llm_thinking_level,
         )
     return _llm_cache[target_model]

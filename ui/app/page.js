@@ -272,6 +272,7 @@ export default function Home() {
   const [gatewayOk, setGatewayOk] = useState(true);
   const [savedRepos, setSavedRepos] = useState([]);
   const [copiedMsgIdx, setCopiedMsgIdx] = useState(null);
+  const [ingestElapsed, setIngestElapsed] = useState(0);
 
   const chatRef = useRef(null);
   const questionRef = useRef(null);
@@ -315,6 +316,18 @@ export default function Home() {
     }
   }, [messages, streaming]);
 
+  // Track elapsed ingestion seconds
+  useEffect(() => {
+    if (!ingesting) {
+      setIngestElapsed(0);
+      return;
+    }
+    const timer = setInterval(() => {
+      setIngestElapsed((sec) => sec + 1);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [ingesting]);
+
   // Ingestion handler
   const handleIngest = useCallback(
     async (urlToIngest) => {
@@ -325,6 +338,7 @@ export default function Home() {
       trackEvent("repo_ingest_started", { repo_url: targetUrl, is_preset: isPreset });
 
       setIngesting(true);
+      setIngestElapsed(0);
       setIngestState({ status: "PROCESSING", message: "Starting repository ingestion pipeline..." });
       setMessages([]);
       setSessionId(null);
@@ -367,9 +381,15 @@ export default function Home() {
 
         if (pollRef.current) clearInterval(pollRef.current);
 
+        let consecutiveErrors = 0;
+        let pollInFlight = false;
+
         pollRef.current = setInterval(async () => {
+          if (pollInFlight) return;
+          pollInFlight = true;
           try {
             const status = await getIngestStatus(data.repo_id);
+            consecutiveErrors = 0;
             setIngestState(status);
 
             if (status.status === "READY" || status.status === "FAILED") {
@@ -398,9 +418,26 @@ export default function Home() {
                 questionRef.current?.focus();
               }
             }
-          } catch {
-            clearInterval(pollRef.current);
-            setIngesting(false);
+          } catch (pollErr) {
+            consecutiveErrors += 1;
+            if (consecutiveErrors >= 5) {
+              clearInterval(pollRef.current);
+              setIngesting(false);
+              const errMsg = pollErr?.message || "Lost connection while checking ingestion status. Please retry.";
+              setIngestState({
+                status: "FAILED",
+                error_message: errMsg,
+              });
+              trackEvent("repo_ingest_completed", {
+                repo_id: data.repo_id,
+                repo_url: targetUrl,
+                status: "FAILED",
+                cached: false,
+                error_message: errMsg,
+              });
+            }
+          } finally {
+            pollInFlight = false;
           }
         }, 2500);
       } catch (err) {
@@ -719,7 +756,7 @@ export default function Home() {
                 <span>
                   {ingestState.status === "PROCESSING" && (
                     <>
-                      <strong>Processing repository:</strong> Fetching files, generating AST chunks, and computing vector embeddings...
+                      <strong>Processing repository{ingestElapsed > 0 ? ` (${ingestElapsed}s)` : ""}:</strong> Fetching files, splitting code, and computing vector embeddings...
                     </>
                   )}
                   {ingestState.status === "FAILED" && (

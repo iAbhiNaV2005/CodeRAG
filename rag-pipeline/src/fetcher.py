@@ -5,12 +5,16 @@ Accepts a GitHub URL, walks the file tree, filters to code files,
 downloads raw content, and optionally uploads to S3.
 """
 
+import base64
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
+from urllib.parse import quote
 
 import boto3
+import httpx
 from github import Github, GithubException
 
 from src.config import get_settings
@@ -208,93 +212,120 @@ def fetch_repo(repo_url: str, upload_to_s3: bool = True) -> FetchResult:
             s3_kwargs["aws_secret_access_key"] = settings.aws_secret_access_key
         s3_client = boto3.client("s3", **s3_kwargs)
 
-    # Walk the file tree recursively
+    # Walk the file tree in 1 API call via Git Trees API and fetch blobs concurrently
     files: list[RawFile] = []
     skipped = 0
     total_bytes = 0
     truncated = False
 
-    def _limit_reached() -> bool:
-        return (
-            len(files) >= settings.max_repo_files
-            or total_bytes >= settings.max_repo_total_bytes
+    try:
+        git_tree = repo.get_git_tree(commit_hash, recursive=True)
+    except GithubException as e:
+        raise RuntimeError(f"Failed to read repository tree: {e}") from e
+
+    if getattr(git_tree, "truncated", False):
+        truncated = True
+
+    candidate_blobs = []
+    for element in git_tree.tree:
+        if element.type != "blob":
+            continue
+
+        if _should_skip_path(element.path):
+            skipped += 1
+            continue
+
+        language = _get_language(element.path)
+        if language is None:
+            skipped += 1
+            continue
+
+        if element.size and element.size > MAX_FILE_SIZE_BYTES:
+            logger.debug("Skipping large file (%d bytes): %s", element.size, element.path)
+            skipped += 1
+            continue
+
+        if len(candidate_blobs) >= settings.max_repo_files:
+            truncated = True
+            break
+
+        candidate_blobs.append((element, language))
+
+    headers = {"User-Agent": "CodeRAG/1.0"}
+    if settings.github_token:
+        headers["Authorization"] = f"Bearer {settings.github_token}"
+
+    def _download_and_archive(client: httpx.Client, element, language: str) -> RawFile | None:
+        raw_url = (
+            f"https://raw.githubusercontent.com/{owner}/{repo_name}/{commit_hash}/"
+            f"{quote(element.path, safe='/')}"
+        )
+        decoded: str | None = None
+        try:
+            resp = client.get(raw_url, headers=headers)
+            if resp.status_code == 200:
+                decoded = resp.content.decode("utf-8", errors="replace")
+        except Exception:
+            decoded = None
+
+        if decoded is None:
+            try:
+                blob = repo.get_git_blob(element.sha)
+                decoded = base64.b64decode(blob.content).decode("utf-8", errors="replace")
+            except Exception:
+                logger.warning("Could not fetch file: %s", element.path)
+                return None
+
+        if not decoded.strip():
+            return None
+
+        if s3_client:
+            s3_key = f"repos/{repo_id}/{element.path}"
+            try:
+                s3_client.put_object(
+                    Bucket=settings.s3_bucket,
+                    Key=s3_key,
+                    Body=decoded.encode("utf-8"),
+                    ContentType="text/plain",
+                )
+            except Exception as e:
+                logger.warning("Failed to upload %s to S3: %s", s3_key, e)
+
+        return RawFile(
+            path=element.path,
+            language=language,
+            content=decoded,
+            size=element.size or len(decoded.encode("utf-8")),
         )
 
-    def _walk_tree(contents):
-        nonlocal skipped, total_bytes, truncated
-        for content_file in contents:
-            if _limit_reached():
-                truncated = True
-                return
-
-            if content_file.type == "dir":
-                if not _should_skip_path(content_file.path):
-                    try:
-                        _walk_tree(repo.get_contents(content_file.path))
-                    except GithubException:
-                        logger.warning("Could not read directory: %s", content_file.path)
-                        skipped += 1
-                continue
-
-            # It's a file
-            if _should_skip_path(content_file.path):
-                skipped += 1
-                continue
-
-            language = _get_language(content_file.path)
-            if language is None:
-                skipped += 1
-                continue
-
-            if content_file.size and content_file.size > MAX_FILE_SIZE_BYTES:
-                logger.debug("Skipping large file (%d bytes): %s", content_file.size, content_file.path)
-                skipped += 1
-                continue
-
-            # Download content
-            try:
-                decoded = content_file.decoded_content.decode("utf-8", errors="replace")
-            except (GithubException, AssertionError):
-                logger.warning("Could not decode file: %s", content_file.path)
-                skipped += 1
-                continue
-
-            if not decoded.strip():
-                skipped += 1
-                continue
-
-            decoded_size = len(decoded.encode("utf-8"))
-            if total_bytes + decoded_size > settings.max_repo_total_bytes:
-                truncated = True
-                return
-
-            raw_file = RawFile(
-                path=content_file.path,
-                language=language,
-                content=decoded,
-                size=content_file.size or decoded_size,
-            )
-            files.append(raw_file)
-            total_bytes += decoded_size
-
-            # Upload to S3
-            if s3_client:
-                s3_key = f"repos/{repo_id}/{content_file.path}"
+    ordered_results: dict[str, RawFile] = {}
+    with httpx.Client(timeout=15.0, follow_redirects=True) as client:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = {
+                pool.submit(_download_and_archive, client, el, lang): el.path
+                for el, lang in candidate_blobs
+            }
+            for fut in as_completed(futures):
+                path = futures[fut]
                 try:
-                    s3_client.put_object(
-                        Bucket=settings.s3_bucket,
-                        Key=s3_key,
-                        Body=decoded.encode("utf-8"),
-                        ContentType="text/plain",
-                    )
-                except Exception as e:
-                    logger.warning("Failed to upload %s to S3: %s", s3_key, e)
+                    rf = fut.result()
+                except Exception:
+                    rf = None
+                if rf is None:
+                    skipped += 1
+                else:
+                    ordered_results[path] = rf
 
-    try:
-        root_contents = repo.get_contents("")
-        _walk_tree(root_contents)
-    except GithubException as e:
-        raise RuntimeError(f"Failed to read repository contents: {e}") from e
+    for el, _ in candidate_blobs:
+        rf = ordered_results.get(el.path)
+        if rf is None:
+            continue
+        decoded_size = len(rf.content.encode("utf-8"))
+        if total_bytes + decoded_size > settings.max_repo_total_bytes:
+            truncated = True
+            break
+        files.append(rf)
+        total_bytes += decoded_size
 
     if truncated:
         logger.warning(

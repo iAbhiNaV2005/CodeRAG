@@ -113,27 +113,41 @@ class TestFetchRepoGuardrails:
                 fetch_repo("https://github.com/owner/huge-repo", upload_to_s3=False)
 
     def test_truncates_at_max_files(self):
-        def make_file(idx):
-            f = MagicMock()
-            f.type = "file"
-            f.path = f"src/file_{idx}.py"
-            f.size = 20
-            f.decoded_content = f"x = {idx}\n".encode("utf-8")
-            return f
+        def make_element(idx):
+            el = MagicMock()
+            el.type = "blob"
+            el.path = f"src/file_{idx}.py"
+            el.size = 20
+            el.sha = f"sha_{idx}"
+            return el
 
         mock_branch = MagicMock()
         mock_branch.commit.sha = "abc123def456789"
+        mock_tree = MagicMock()
+        mock_tree.truncated = False
+        mock_tree.tree = [make_element(i) for i in range(5)]
+
         mock_repo = MagicMock()
         mock_repo.size = 500
         mock_repo.default_branch = "main"
         mock_repo.get_branch.return_value = mock_branch
-        mock_repo.get_contents.return_value = [make_file(i) for i in range(5)]
+        mock_repo.get_git_tree.return_value = mock_tree
 
         mock_gh = MagicMock()
         mock_gh.get_repo.return_value = mock_repo
 
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.content = b"x = 1\n"
+
+        mock_client = MagicMock()
+        mock_client.get.return_value = mock_resp
+        mock_client.__enter__ = MagicMock(return_value=mock_client)
+        mock_client.__exit__ = MagicMock(return_value=False)
+
         with patch("src.fetcher.get_settings", return_value=Settings(max_repo_files=2)), \
-             patch("src.fetcher.Github", return_value=mock_gh):
+             patch("src.fetcher.Github", return_value=mock_gh), \
+             patch("src.fetcher.httpx.Client", return_value=mock_client):
             result = fetch_repo("https://github.com/owner/demo", upload_to_s3=False)
 
         assert len(result.files) == 2
