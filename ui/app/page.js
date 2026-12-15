@@ -2,7 +2,7 @@
 
 import { useState, useRef, useEffect, useCallback } from "react";
 import { ingestRepo, getIngestStatus, streamChat, clearToken, checkGatewayHealth } from "./lib/api";
-import { trackEvent } from "./lib/analytics";
+import { trackEvent, captureException } from "./lib/analytics";
 
 const SAMPLE_REPOS = [
   { name: "sindresorhus/is", url: "https://github.com/sindresorhus/is", note: "TypeScript • 275 chunks" },
@@ -428,6 +428,11 @@ export default function Home() {
                 status: "FAILED",
                 error_message: errMsg,
               });
+              captureException(pollErr, {
+                stage: "ingest_poll",
+                repo_id: data.repo_id,
+                repo_url: targetUrl,
+              });
               trackEvent("repo_ingest_completed", {
                 repo_id: data.repo_id,
                 repo_url: targetUrl,
@@ -442,6 +447,10 @@ export default function Home() {
         }, 2500);
       } catch (err) {
         const errorMessage = err.message || "Could not process repository";
+        captureException(err, {
+          stage: "ingest_start",
+          repo_url: targetUrl,
+        });
         setIngestState({
           status: "FAILED",
           error_message: errorMessage,
@@ -534,6 +543,10 @@ export default function Home() {
         },
         onError: (err) => {
           finished = true;
+          captureException(err instanceof Error ? err : new Error(String(err)), {
+            stage: "chat_stream",
+            repo_id: repoId,
+          });
           trackEvent("answer_error", {
             repo_id: repoId,
             error: String(err),

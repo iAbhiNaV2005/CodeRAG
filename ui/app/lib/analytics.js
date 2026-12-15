@@ -32,6 +32,7 @@ export function initAnalytics() {
     person_profiles: "always",
     capture_pageview: true,
     capture_pageleave: true,
+    capture_exceptions: true,
   });
 
   const userId = getOrCreateUserId();
@@ -46,4 +47,12 @@ export function initAnalytics() {
 export function trackEvent(eventName, properties = {}) {
   if (typeof window === "undefined" || !initialized) return;
   posthog.capture(eventName, properties);
+}
+
+/** Report a caught error or exception to PostHog Error Tracking. */
+export function captureException(error, properties = {}) {
+  if (typeof window === "undefined") return;
+  if (!initialized) initAnalytics();
+  if (!initialized) return;
+  posthog.captureException(error, properties);
 }
